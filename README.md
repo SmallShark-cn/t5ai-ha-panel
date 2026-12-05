@@ -3,7 +3,6 @@
 用一块 **涂鸦 T5AI-Board（3.5" ILI9488 480×320 RGB + GT1151 触摸）** 做的墙面式 Home Assistant 控制面板。
 纯 C + LVGL v9，走 HA 的 **REST API**（不用 MQTT，因为 MQTT 无法枚举设备清单）。
 
-![面板实拍](assets/background.jpg)
 
 ---
 
