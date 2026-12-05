@@ -1,0 +1,48 @@
+# OS / editor
+.DS_Store
+*.swp
+*~
+Thumbs.db
+
+# ---- 私密配置（绝对不要提交）----
+**/app_secrets.h
+.env*
+*.token
+*access token*
+
+# ---- 构建产物 ----
+**/.build/
+**/dist/
+**/build/
+**/.cache/
+**/*.bin
+**/*.elf
+**/*.map
+**/*.nm
+**/*.obj
+**/*.a
+**/*.lib
+compile_commands.json
+sdkconfig
+sdkconfig.old
+
+# ---- IDE / SDK 元数据 ----
+**/.tuyaopen/
+**/.share/
+**/.miniapp.bak.*/
+
+# ---- TuyaOpen IDE 自带的代理技能副本（体积大且与业务无关）----
+.agents/
+.claude/
+
+# ---- 手机面板模板（本项目未使用）----
+source/miniapp/
+
+# ---- PC 端运行时日志 ----
+tools/pc_agent/access.log
+tools/pc_agent/agent.out
+tools/pc_agent/agent.err
+
+# ---- 临时文件 ----
+tmp/
+*.log

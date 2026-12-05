@@ -1,0 +1,21 @@
+{
+    "configurations": [
+        {
+            "name": "TuyaOpen",
+            "compileCommands": "${workspaceFolder}/source/embedded/.build/compile_commands.json",
+            "includePath": [
+                "${workspaceFolder}/source/embedded/include",
+                "D:/Tuya/TuyaOpenIDE/TuyaOpenSDK/src/common/include",
+                "D:/Tuya/TuyaOpenIDE/TuyaOpenSDK/src/system/include",
+                "D:/Tuya/TuyaOpenIDE/TuyaOpenSDK/src/system/**/include",
+                "D:/Tuya/TuyaOpenIDE/TuyaOpenSDK/src/third_party/**",
+                "D:/Tuya/TuyaOpenIDE/TuyaOpenSDK/platform/T5AI/tuyaos/tuyaos_adapter/include/**",
+                "D:/Tuya/TuyaOpenIDE/TuyaOpenSDK/boards/T5AI/**"
+            ],
+            "defines": [],
+            "cStandard": "c11",
+            "intelliSenseMode": "gcc-arm"
+        }
+    ],
+    "version": 4
+}
