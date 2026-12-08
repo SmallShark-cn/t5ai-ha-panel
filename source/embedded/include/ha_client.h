@@ -57,12 +57,18 @@ int ha_client_count(void);
 OPERATE_RET pc_cmd(const char *c, int v);
 OPERATE_RET pc_status(int *input, int *bright);
 void pc_wake(void);
+/* 广播发现：更新/读取 PC 地址 */
+void pc_set_endpoint(const char *host, int port);
+void pc_get_endpoint(char *host, size_t n, int *port);
 /* 由轮询线程周期调用；UI 通过 pc_get_cached 读缓存，避免在 LVGL 线程里发网络请求 */
 OPERATE_RET pc_refresh_status(void);
 /* UI 线程用：只入队，不阻塞（轮询线程执行） */
 void pc_cmd_async(const char *c, int v);
 void pc_wake_async(void);
 void pc_process_commands(void);
+/* 唤醒后立刻刷一次 PC 状态（避免显示旧值） */
+void pc_request_refresh(void);
+bool pc_take_refresh_request(void);
 void pc_get_cached(bool *online, int *input, int *bright);
 
 /* 调用服务：开关 / 亮度 / 色温 / RGB */

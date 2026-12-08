@@ -52,6 +52,59 @@ static int link_status_cb(void *data)
 /* ------------------------------------------------------------------ */
 /* HA 閺夌儐鍠涢妤冪棯鐠恒劉鏌?                                                        */
 /* ------------------------------------------------------------------ */
+#define PC_DISCOVER_PORT 8125
+
+static void pc_discover_thread(void *arg)
+{
+    int fd;
+    int one = 1;
+
+    (void)arg;
+    tal_system_sleep(2000);
+
+    fd = tal_net_socket_create(PROTOCOL_UDP);
+    if (fd < 0) {
+        PR_ERR("disc: socket failed");
+        return;
+    }
+    tal_net_setsockopt(fd, 0xfff, 0x0020, &one, sizeof(one));
+    if (tal_net_bind(fd, 0, PC_DISCOVER_PORT) != 0) {
+        PR_ERR("disc: bind %d failed", PC_DISCOVER_PORT);
+        tal_net_close(fd);
+        return;
+    }
+    PR_NOTICE("disc: listening udp/%d", PC_DISCOVER_PORT);
+
+    /* 用 socket 自身的接收超时，避免 select 传 NULL 的兼容问题 */
+    tal_net_set_timeout(fd, 2000, TRANS_RECV);
+
+    for (;;) {
+        char buf[96];
+        TUYA_IP_ADDR_T from = 0;
+        uint16_t from_port = 0;
+        int n = tal_net_recvfrom(fd, buf, sizeof(buf) - 1, &from, &from_port);
+
+        if (n > 0) {
+            char *p1;
+            char *p2;
+            buf[n] = '\0';
+            if (strncmp(buf, "HAPC|", 5) == 0) {
+                p1 = buf + 5;
+                p2 = strchr(p1, '|');
+                if (p2) {
+                    int port;
+                    *p2 = '\0';
+                    port = atoi(p2 + 1);
+                    if (port <= 0) {
+                        port = APP_PC_PORT;
+                    }
+                    pc_set_endpoint(p1, port);
+                }
+            }
+        }
+    }
+}
+
 static void ha_poll_thread(void *arg)
 {
     uint32_t last_sync = 0;
@@ -83,7 +136,8 @@ static void ha_poll_thread(void *arg)
         /* PC 状态（亮度/输入源）每 5 秒刷一次；PC 关机时这里会失败，属正常 */
         {
             static uint32_t last_pc = 0;
-            if (tal_system_get_millisecond() - last_pc >= 5000) {
+            if (pc_take_refresh_request() ||
+                tal_system_get_millisecond() - last_pc >= 5000) {
                 (void)pc_refresh_status();
                 last_pc = tal_system_get_millisecond();
             }
@@ -134,6 +188,17 @@ static void user_main(void)
     PR_NOTICE("ui: started");
 
     /* HA 閺夌儐鍠涢妤冪棯鐠恒劉鏌?*/
+    {
+        static THREAD_HANDLE disc_thread = NULL;
+        THREAD_CFG_T dcfg;
+
+        memset(&dcfg, 0, sizeof(dcfg));
+        dcfg.stackDepth = 1024 * 4;
+        dcfg.priority = THREAD_PRIO_3;
+        dcfg.thrdname = "pc_disc";
+        tal_thread_create_and_start(&disc_thread, NULL, NULL, pc_discover_thread, NULL, &dcfg);
+    }
+
     memset(&cfg, 0, sizeof(cfg));
     cfg.stackDepth = 1024 * 10;
     cfg.priority = THREAD_PRIO_2;

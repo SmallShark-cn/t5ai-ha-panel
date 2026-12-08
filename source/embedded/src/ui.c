@@ -67,9 +67,7 @@ extern const lv_image_dsc_t bg_image;
 /* 状态                                                                */
 /* ------------------------------------------------------------------ */
 typedef enum {
-    TAB_DEVICES = 0,      /* 灯 + 插座合并 */
-    TAB_SCENES,
-    TAB_PC,
+    TAB_HOME = 0,         /* 灯 + 插座 + 场景 + PC + 显示器，全部一页 */
     TAB_SETTINGS,
     TAB_MAX
 } ui_tab_t;
@@ -90,7 +88,25 @@ static card_widget_t s_cards[HA_MAX_ENTITIES];
 static int  s_card_ent[HA_MAX_ENTITIES];
 static int  s_card_n = 0;
 static int  s_lp_idx = -1;            /* 刚触发长按的卡片，抑制随后的 CLICKED */
-static ui_tab_t s_tab = TAB_DEVICES;
+static ui_tab_t s_tab = TAB_HOME;
+
+/* ---------------- 排版（拖动排序）+ 编辑模式 ---------------- */
+#define KV_KEY_ORDER     "ord1"
+#define SLOT_MAX         (HA_MAX_ENTITIES + 2)
+#define EDIT_COLS        2
+#define CARD_GAP         8
+
+static bool s_edit_mode = false;
+static lv_obj_t *s_edit_btn = NULL;
+static lv_obj_t *s_edit_lbl = NULL;
+static int  s_slots[SLOT_MAX];          /* >=0 实体下标；-1=PC；-2=Monitor */
+static char s_slot_tok[SLOT_MAX][HA_ID_LEN];
+static int  s_slot_n = 0;
+static lv_obj_t *s_home_cards[SLOT_MAX];
+static char s_order[SLOT_MAX][HA_ID_LEN];
+static int  s_order_n = 0;
+static lv_point_t s_drag_last;
+static lv_obj_t *s_drag_obj = NULL;
 
 static lv_obj_t *s_dim = NULL;        /* 遮罩 */
 static lv_obj_t *s_detail = NULL;     /* 底部卡片 */
@@ -142,6 +158,49 @@ static void hidden_sync_from_visible(void)
             hidden_add(s_snap[i].entity_id);
         }
     }
+}
+
+static void order_save(void)
+{
+    char buf[SLOT_MAX * HA_ID_LEN + 8];
+    size_t o = 0;
+    int i;
+
+    buf[0] = '\0';
+    for (i = 0; i < s_slot_n; i++) {
+        int n = snprintf(buf + o, sizeof(buf) - o, "%s;", s_slot_tok[i]);
+        if (n <= 0 || (size_t)n >= sizeof(buf) - o) {
+            break;
+        }
+        o += (size_t)n;
+    }
+    if (tal_kv_set(KV_KEY_ORDER, (const uint8_t *)buf, strlen(buf) + 1) != 0) {
+        PR_WARN("ui: save order failed");
+    } else {
+        PR_NOTICE("ui: order saved (%d)", s_slot_n);
+    }
+}
+
+static void order_load(void)
+{
+    uint8_t *buf = NULL;
+    size_t len = 0;
+
+    s_order_n = 0;
+    if (tal_kv_get(KV_KEY_ORDER, &buf, &len) != 0 || buf == NULL || len == 0) {
+        return;
+    }
+    {
+        char *p2 = (char *)buf;
+        char *tok = strtok(p2, ";");
+        while (tok && s_order_n < SLOT_MAX) {
+            strncpy(s_order[s_order_n], tok, HA_ID_LEN - 1);
+            s_order[s_order_n][HA_ID_LEN - 1] = '\0';
+            s_order_n++;
+            tok = strtok(NULL, ";");
+        }
+    }
+    PR_NOTICE("ui: order loaded (%d)", s_order_n);
 }
 
 static void hidden_save(void)
@@ -265,6 +324,7 @@ static void card_press_cb(lv_event_t *e);
 static void card_release_cb(lv_event_t *e);
 static void card_toggle_cb(lv_event_t *e);
 static void card_long_cb(lv_event_t *e);
+static void content_rebuild(void);
 static void detail_open(int ent_idx);
 static void slide_in_ready(lv_anim_t *a);
 static void detail_pc_open(void);
@@ -595,6 +655,7 @@ void ui_wake(void)
     }
     disp_enable_update(lv_display_get_default());
     disp_set_backlight(lv_display_get_default(), 100);
+    pc_request_refresh();          /* 唤醒后立刻刷新 PC / 显示器状态 */
 
     /* RGB 屏没有显存：停刷期间画面会丢，唤醒后必须整屏重绘一次，
        否则静态内容（设备名等）会留白 —— LVGL 只会重绘"变化过"的区域。 */
@@ -681,6 +742,10 @@ static void card_release_cb(lv_event_t *e)
 static void card_toggle_cb(lv_event_t *e)
 {
     int card_idx = (int)(intptr_t)lv_event_get_user_data(e);
+
+    if (s_edit_mode) {
+        return;
+    }
     int ent_idx;
     const ha_entity_t *it;
     bool target;
@@ -709,6 +774,10 @@ static void card_toggle_cb(lv_event_t *e)
 static void card_long_cb(lv_event_t *e)
 {
     int card_idx = (int)(intptr_t)lv_event_get_user_data(e);
+
+    if (s_edit_mode) {
+        return;
+    }
     int ent_idx;
 
     if (card_idx < 0 || card_idx >= s_card_n) {
@@ -948,6 +1017,9 @@ static lv_obj_t *pc_card_create(lv_obj_t *parent, const char *title,
 static void pc_card_tap_cb(lv_event_t *e)
 {
     (void)e;
+    if (s_edit_mode) {
+        return;
+    }
     /* 长按刚结束 500ms 内的点击忽略，避免长按又触发一次开关 */
     if (s_pc_lp_ts && (tal_system_get_millisecond() - s_pc_lp_ts) < 500) {
         s_pc_lp_ts = 0;
@@ -972,6 +1044,9 @@ static void pc_card_tap_cb(lv_event_t *e)
 static void pc_card_lp_cb(lv_event_t *e)
 {
     (void)e;
+    if (s_edit_mode) {
+        return;
+    }
     s_pc_lp_ts = tal_system_get_millisecond();
     detail_pc_open();
 }
@@ -980,6 +1055,9 @@ static void pc_card_lp_cb(lv_event_t *e)
 static void mon_card_tap_cb(lv_event_t *e)
 {
     (void)e;
+    if (s_edit_mode) {
+        return;
+    }
     if (s_mon_lp_ts && (tal_system_get_millisecond() - s_mon_lp_ts) < 500) {
         s_mon_lp_ts = 0;
         return;
@@ -995,26 +1073,11 @@ static void mon_card_tap_cb(lv_event_t *e)
 static void mon_card_lp_cb(lv_event_t *e)
 {
     (void)e;
+    if (s_edit_mode) {
+        return;
+    }
     s_mon_lp_ts = tal_system_get_millisecond();
     detail_mon_open();
-}
-
-static void pc_build(lv_obj_t *parent)
-{
-    lv_obj_t *tip;
-
-    (void)parent;
-
-    s_pc_card = pc_card_create(s_content, "PC", pc_card_tap_cb, pc_card_lp_cb,
-                               &s_pc_state, &s_pc_bar);
-    s_mon_card = pc_card_create(s_content, "Monitor", mon_card_tap_cb, mon_card_lp_cb,
-                                &s_mon_state, &s_mon_bar);
-
-    tip = lv_label_create(s_content);
-    lv_obj_set_width(tip, SCR_W - 24);
-    lv_obj_set_style_text_font(tip, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(tip, lv_color_hex(COL_DIM), 0);
-    lv_label_set_text(tip, "Tap = on/off, hold = detail");
 }
 
 /* ---------------- 卡片状态刷新 ---------------- */
@@ -1172,23 +1235,25 @@ static void dp_shutdown_cb(lv_event_t *e)
 }
 
 static void dp_lock_cb(lv_event_t *e) { (void)e; pc_cmd_async("lock", -1); }
+static void dp_sleep_cb(lv_event_t *e) { (void)e; pc_cmd_async("sleep", -1); }
 static void dp_wake_cb(lv_event_t *e) { (void)e; pc_wake_async(); }
 
 static void detail_pc_open(void)
 {
     lv_obj_t *p = detail_shell("PC", 1);
 
-    detail_button(p, "SHUTDOWN (5s)", 12, 60, SCR_W - 24, 56, 0x8B2B2B, dp_shutdown_cb, NULL);
-    detail_button(p, "LOCK PC", 12, 128, SCR_W - 24, 56, COL_BTN, dp_lock_cb, NULL);
-    detail_button(p, "WAKE (WoL)", 12, 196, SCR_W - 24, 56, 0x1F4F2F, dp_wake_cb, NULL);
+    detail_button(p, "SHUTDOWN (5s)", 12, 56, SCR_W - 24, 54, 0x8B2B2B, dp_shutdown_cb, NULL);
+    detail_button(p, "SLEEP PC", 12, 118, SCR_W - 24, 54, 0x2A3F5F, dp_sleep_cb, NULL);
+    detail_button(p, "LOCK PC", 12, 180, SCR_W - 24, 54, COL_BTN, dp_lock_cb, NULL);
+    detail_button(p, "WAKE (WoL)", 12, 242, SCR_W - 24, 54, 0x1F4F2F, dp_wake_cb, NULL);
 
     {
         lv_obj_t *tip = lv_label_create(p);
         lv_obj_set_width(tip, SCR_W - 24);
         lv_obj_set_style_text_font(tip, &lv_font_montserrat_12, 0);
         lv_obj_set_style_text_color(tip, lv_color_hex(COL_DIM), 0);
-        lv_label_set_text(tip, "Card tap: shutdown / wake / cancel");
-        lv_obj_set_pos(tip, 12, 268);
+        lv_label_set_text(tip, "SLEEP = suspend to RAM (fast resume)");
+        lv_obj_set_pos(tip, 12, 306);
     }
 }
 
@@ -1439,13 +1504,137 @@ static void settings_build(lv_obj_t *parent)
 static bool tab_match(const ha_entity_t *e)
 {
     switch (s_tab) {
-    case TAB_DEVICES:
-        return (e->kind == HA_KIND_LIGHT) || (e->kind == HA_KIND_SWITCH);
-    case TAB_SCENES:
-        return e->kind == HA_KIND_SCENE;
+    case TAB_HOME:
+        return (e->kind == HA_KIND_LIGHT) || (e->kind == HA_KIND_SWITCH) ||
+               (e->kind == HA_KIND_SCENE);
     default:
         return false;
     }
+}
+
+/* ---------------- 编辑模式：网格布局 + 拖动排序 ---------------- */
+static void home_relayout(void)
+{
+    int i;
+
+    if (!s_content || !s_edit_mode) {
+        return;
+    }
+    lv_obj_set_layout(s_content, LV_LAYOUT_NONE);
+    for (i = 0; i < s_slot_n && i < SLOT_MAX; i++) {
+        lv_obj_t *c = s_home_cards[i];
+        if (!c) {
+            continue;
+        }
+        lv_obj_set_pos(c, 8 + (i % EDIT_COLS) * (CARD_W + CARD_GAP),
+                       8 + (i / EDIT_COLS) * (CARD_H + CARD_GAP));
+    }
+}
+
+static void home_drop(lv_obj_t *card)
+{
+    int i;
+    int idx = -1;
+    int drop;
+    int col;
+    int row;
+
+    for (i = 0; i < s_slot_n; i++) {
+        if (s_home_cards[i] == card) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        return;
+    }
+    col = (lv_obj_get_x(card) - 8 + (CARD_W + CARD_GAP) / 2) / (CARD_W + CARD_GAP);
+    row = (lv_obj_get_y(card) - 8 + (CARD_H + CARD_GAP) / 2) / (CARD_H + CARD_GAP);
+    if (col < 0) {
+        col = 0;
+    }
+    if (col > EDIT_COLS - 1) {
+        col = EDIT_COLS - 1;
+    }
+    if (row < 0) {
+        row = 0;
+    }
+    drop = row * EDIT_COLS + col;
+    if (drop > s_slot_n - 1) {
+        drop = s_slot_n - 1;
+    }
+
+    if (drop != idx) {
+        int slot = s_slots[idx];
+        char tok[HA_ID_LEN];
+        lv_obj_t *moved = s_home_cards[idx];
+
+        memcpy(tok, s_slot_tok[idx], sizeof(tok));
+        if (drop > idx) {
+            for (i = idx; i < drop; i++) {
+                s_slots[i] = s_slots[i + 1];
+                memcpy(s_slot_tok[i], s_slot_tok[i + 1], HA_ID_LEN);
+                s_home_cards[i] = s_home_cards[i + 1];
+            }
+        } else {
+            for (i = idx; i > drop; i--) {
+                s_slots[i] = s_slots[i - 1];
+                memcpy(s_slot_tok[i], s_slot_tok[i - 1], HA_ID_LEN);
+                s_home_cards[i] = s_home_cards[i - 1];
+            }
+        }
+        s_slots[drop] = slot;
+        memcpy(s_slot_tok[drop], tok, sizeof(tok));
+        s_home_cards[drop] = moved;
+        order_save();
+    }
+    home_relayout();
+}
+
+static void home_drag_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t *card = lv_event_get_current_target(e);
+    lv_indev_t *ind;
+    lv_point_t p;
+
+    if (!s_edit_mode) {
+        return;
+    }
+    ind = lv_indev_active();
+    if (!ind) {
+        return;
+    }
+    lv_indev_get_point(ind, &p);
+
+    if (code == LV_EVENT_PRESSED) {
+        s_drag_obj = card;
+        s_drag_last = p;
+        lv_obj_move_foreground(card);
+    } else if (code == LV_EVENT_PRESSING) {
+        if (s_drag_obj == card) {
+            lv_obj_set_pos(card,
+                           lv_obj_get_x(card) + (p.x - s_drag_last.x),
+                           lv_obj_get_y(card) + (p.y - s_drag_last.y));
+            s_drag_last = p;
+        }
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (s_drag_obj == card) {
+            s_drag_obj = NULL;
+            home_drop(card);
+        }
+    }
+}
+
+static void edit_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_edit_mode = !s_edit_mode;
+    PR_NOTICE("ui: edit mode %d", s_edit_mode);
+    if (s_edit_lbl) {
+        lv_label_set_text(s_edit_lbl, s_edit_mode ? "DONE" : "EDIT");
+    }
+    content_rebuild();
 }
 
 static void content_rebuild(void)
@@ -1460,35 +1649,108 @@ static void content_rebuild(void)
     memset(s_cards, 0, sizeof(s_cards));
 
     if (s_tab == TAB_SETTINGS) {
+        s_slot_n = 0;
         settings_build(s_content);
         return;
     }
-    if (s_tab == TAB_PC) {
-        pc_build(s_content);
-        return;
+
+    /* 1) 候选：可见实体 + PC + Monitor */
+    {
+        int cand[SLOT_MAX];
+        char cand_tok[SLOT_MAX][HA_ID_LEN];
+        int cand_n = 0;
+
+        for (i = 0; i < s_snap_n && cand_n < SLOT_MAX - 2; i++) {
+            if (!tab_match(&s_snap[i]) || !s_visible[i]) {
+                continue;
+            }
+            cand[cand_n] = i;
+            strncpy(cand_tok[cand_n], s_snap[i].entity_id, HA_ID_LEN - 1);
+            cand_tok[cand_n][HA_ID_LEN - 1] = '\0';
+            cand_n++;
+        }
+        cand[cand_n] = -1;
+        strcpy(cand_tok[cand_n], "PC");
+        cand_n++;
+        cand[cand_n] = -2;
+        strcpy(cand_tok[cand_n], "MON");
+        cand_n++;
+
+        /* 2) 按持久化顺序排序 */
+        if (s_order_n > 0) {
+            int used[SLOT_MAX] = {0};
+            int oi;
+
+            s_slot_n = 0;
+            for (oi = 0; oi < s_order_n; oi++) {
+                for (i = 0; i < cand_n; i++) {
+                    if (!used[i] && strcmp(cand_tok[i], s_order[oi]) == 0) {
+                        s_slots[s_slot_n] = cand[i];
+                        memcpy(s_slot_tok[s_slot_n], cand_tok[i], HA_ID_LEN);
+                        s_slot_n++;
+                        used[i] = 1;
+                        break;
+                    }
+                }
+            }
+            for (i = 0; i < cand_n; i++) {
+                if (!used[i]) {
+                    s_slots[s_slot_n] = cand[i];
+                    memcpy(s_slot_tok[s_slot_n], cand_tok[i], HA_ID_LEN);
+                    s_slot_n++;
+                }
+            }
+        } else {
+            for (i = 0; i < cand_n; i++) {
+                s_slots[i] = cand[i];
+                memcpy(s_slot_tok[i], cand_tok[i], HA_ID_LEN);
+            }
+            s_slot_n = cand_n;
+        }
     }
 
-    for (i = 0; i < s_snap_n; i++) {
-        if (!tab_match(&s_snap[i])) {
-            continue;
-        }
-        if (!s_visible[i]) {
-            continue;
-        }
-        card_build(s_card_n, i, s_content);
-        s_card_ent[s_card_n] = i;
-        update_card(s_card_n);
-        s_card_n++;
-        if (s_card_n >= HA_MAX_ENTITIES) {
-            break;
+    /* 3) 编辑模式用绝对网格，平时用 flex 自动排列 */
+    if (s_edit_mode) {
+        lv_obj_set_layout(s_content, LV_LAYOUT_NONE);
+    } else {
+        lv_obj_set_layout(s_content, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(s_content, LV_FLEX_FLOW_ROW_WRAP);
+    }
+
+    /* 4) 创建卡片 */
+    {
+        int n;
+        for (n = 0; n < s_slot_n; n++) {
+            lv_obj_t *card = NULL;
+            int ent = s_slots[n];
+
+            if (ent >= 0) {
+                card_build(s_card_n, ent, s_content);
+                s_card_ent[s_card_n] = ent;
+                update_card(s_card_n);
+                card = s_cards[s_card_n].card;
+                s_card_n++;
+            } else if (ent == -1) {
+                card = pc_card_create(s_content, "PC", pc_card_tap_cb, pc_card_lp_cb,
+                                      &s_pc_state, &s_pc_bar);
+                s_pc_card = card;
+            } else {
+                card = pc_card_create(s_content, "Monitor", mon_card_tap_cb, mon_card_lp_cb,
+                                      &s_mon_state, &s_mon_bar);
+                s_mon_card = card;
+            }
+            s_home_cards[n] = card;
+            if (card) {
+                lv_obj_add_event_cb(card, home_drag_cb, LV_EVENT_PRESSED, NULL);
+                lv_obj_add_event_cb(card, home_drag_cb, LV_EVENT_PRESSING, NULL);
+                lv_obj_add_event_cb(card, home_drag_cb, LV_EVENT_RELEASED, NULL);
+                lv_obj_add_event_cb(card, home_drag_cb, LV_EVENT_PRESS_LOST, NULL);
+            }
         }
     }
 
-    if (s_card_n == 0) {
-        lv_obj_t *lbl = lv_label_create(s_content);
-        lv_label_set_text(lbl, (s_tab == TAB_SCENES) ? "No scenes in HA" : "No devices");
-        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_DIM), 0);
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+    if (s_edit_mode) {
+        home_relayout();
     }
 }
 
@@ -1933,6 +2195,8 @@ static void ui_tick(lv_timer_t *t)
         if (strcmp(lv_label_get_text(s_clock_lbl), t) != 0) {
             lv_label_set_text(s_clock_lbl, t);
         }
+        lv_obj_set_style_text_color(s_clock_lbl,
+                                    lv_color_hex(ha_client_last_ok() ? COL_TEXT : COL_DIM), 0);
     }
 
     s_snap_n = ha_client_snapshot(s_snap, HA_MAX_ENTITIES);
@@ -1976,9 +2240,8 @@ static void ui_tick(lv_timer_t *t)
     if (s_tab == TAB_SETTINGS) {
         return;
     }
-    if (s_tab == TAB_PC) {
+    if (s_tab == TAB_HOME) {
         pc_cards_refresh();
-        return;
     }
 
     {
@@ -2090,11 +2353,21 @@ OPERATE_RET ui_init(void)
     lv_obj_set_style_text_color(s_clock_lbl, lv_color_hex(COL_TEXT), 0);
     lv_obj_align(s_clock_lbl, LV_ALIGN_CENTER, 26, 0);
 
-    s_status_lbl = lv_label_create(header);
-    lv_label_set_text(s_status_lbl, s_status_buf);
-    lv_obj_set_style_text_font(s_status_lbl, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(COL_DIM), 0);
-    lv_obj_align(s_status_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
+    s_edit_btn = lv_button_create(header);
+    lv_obj_set_size(s_edit_btn, 58, 26);
+    lv_obj_align(s_edit_btn, LV_ALIGN_RIGHT_MID, -2, 0);
+    lv_obj_set_style_radius(s_edit_btn, 8, 0);
+    lv_obj_set_style_bg_color(s_edit_btn, lv_color_hex(COL_BTN), 0);
+    lv_obj_set_style_shadow_width(s_edit_btn, 0, 0);
+    lv_obj_add_event_cb(s_edit_btn, edit_toggle_cb, LV_EVENT_CLICKED, NULL);
+    s_edit_lbl = lv_label_create(s_edit_btn);
+    lv_label_set_text(s_edit_lbl, "EDIT");
+    lv_obj_set_style_text_font(s_edit_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_edit_lbl, lv_color_hex(COL_TEXT), 0);
+    lv_obj_center(s_edit_lbl);
+
+    /* 状态不单独显示，用时钟颜色表达（绿=在线，灰=离线） */
+    s_status_lbl = NULL;
 
     /* 内容区 */
     s_content = lv_obj_create(s_scr);
@@ -2118,10 +2391,8 @@ OPERATE_RET ui_init(void)
     lv_obj_set_style_pad_all(tabbar, 0, 0);
     lv_obj_remove_flag(tabbar, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_tab_btn[TAB_DEVICES] = make_tab_btn(tabbar, "Devices", TAB_DEVICES, 4);
-    s_tab_btn[TAB_SCENES] = make_tab_btn(tabbar, "Scene", TAB_SCENES, 81);
-    s_tab_btn[TAB_PC] = make_tab_btn(tabbar, "PC", TAB_PC, 158);
-    s_tab_btn[TAB_SETTINGS] = make_tab_btn(tabbar, "Setup", TAB_SETTINGS, 235);
+    s_tab_btn[TAB_HOME] = make_tab_btn(tabbar, "Home", TAB_HOME, 52);
+    s_tab_btn[TAB_SETTINGS] = make_tab_btn(tabbar, "Setup", TAB_SETTINGS, 194);
 
     tab_style_update();
     content_rebuild();
@@ -2141,6 +2412,7 @@ OPERATE_RET ui_init(void)
     led_identify();
     led_cfg_load();
     hidden_load();
+    order_load();
     sleep_cfg_load();
 
     lv_obj_add_event_cb(s_scr, activity_event_cb, LV_EVENT_PRESSED, NULL);

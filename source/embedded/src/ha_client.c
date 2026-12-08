@@ -28,6 +28,9 @@ static bool         s_last_ok = false;
 static uint32_t     s_last_ms = 0;
 static char         s_clock[12] = "--:--";
 static char         s_date[20] = "";
+/* PC 端点：可被 UDP 广播发现动态更新（DHCP 换 IP 也能跟上） */
+static char         s_pc_host[24] = APP_PC_HOST;
+static int          s_pc_port = APP_PC_PORT;
 static bool         s_pc_online = false;
 static int          s_pc_input = -1;
 static int          s_pc_bright = -1;
@@ -471,7 +474,7 @@ OPERATE_RET pc_cmd(const char *c, int v)
     } else {
         snprintf(path, sizeof(path), "/cmd?c=%s", c);
     }
-    if (http_do(APP_PC_HOST, APP_PC_PORT, "GET", path, NULL, rsp, sizeof(rsp)) != OPRT_OK) {
+    if (http_do(s_pc_host, s_pc_port, "GET", path, NULL, rsp, sizeof(rsp)) != OPRT_OK) {
         PR_ERR("pc: cmd %s failed", c);
         return OPRT_COM_ERROR;
     }
@@ -484,7 +487,7 @@ OPERATE_RET pc_status(int *input, int *bright)
     static char rsp[512];
     const char *p;
 
-    if (http_do(APP_PC_HOST, APP_PC_PORT, "GET", "/status", NULL, rsp, sizeof(rsp)) != OPRT_OK) {
+    if (http_do(s_pc_host, s_pc_port, "GET", "/status", NULL, rsp, sizeof(rsp)) != OPRT_OK) {
         return OPRT_COM_ERROR;
     }
     if (bright) {
@@ -498,10 +501,57 @@ OPERATE_RET pc_status(int *input, int *bright)
     return OPRT_OK;
 }
 
+static volatile bool s_pc_need_refresh = false;
+
+/* 由 UDP 广播发现线程调用：更新 PC 地址（DHCP 变了也能自动跟上） */
+void pc_set_endpoint(const char *host, int port)
+{
+    if (!host || !host[0]) {
+        return;
+    }
+    if (strcmp(s_pc_host, host) != 0 || s_pc_port != port) {
+        ha_lock();
+        strncpy(s_pc_host, host, sizeof(s_pc_host) - 1);
+        s_pc_host[sizeof(s_pc_host) - 1] = '\0';
+        s_pc_port = port;
+        ha_unlock();
+        PR_NOTICE("pc: endpoint -> %s:%d", host, port);
+        s_pc_need_refresh = true;
+    }
+}
+
+void pc_get_endpoint(char *host, size_t n, int *port)
+{
+    ha_lock();
+    if (host && n) {
+        strncpy(host, s_pc_host, n - 1);
+        host[n - 1] = '\0';
+    }
+    if (port) {
+        *port = s_pc_port;
+    }
+    ha_unlock();
+}
+
+void pc_request_refresh(void)
+{
+    s_pc_need_refresh = true;
+}
+
+bool pc_take_refresh_request(void)
+{
+    if (s_pc_need_refresh) {
+        s_pc_need_refresh = false;
+        return true;
+    }
+    return false;
+}
+
 OPERATE_RET pc_refresh_status(void)
 {
     int in = -1;
     int br = -1;
+    static int s_fail = 0;
     OPERATE_RET rt = pc_status(&in, &br);
     static bool last_online = false;
 
@@ -514,8 +564,15 @@ OPERATE_RET pc_refresh_status(void)
         }
     }
 
+    if (rt == OPRT_OK) {
+        s_fail = 0;
+    } else if (s_fail < 10) {
+        s_fail++;
+    }
+
     ha_lock();
-    s_pc_online = (rt == OPRT_OK);
+    /* 连续 3 次失败（约 15 秒）才判定离线，避免睡眠/抖动导致状态乱跳 */
+    s_pc_online = (rt == OPRT_OK) || (s_fail < 3 && s_pc_online);
     if (rt == OPRT_OK) {
         s_pc_input = in;
         s_pc_bright = br;
