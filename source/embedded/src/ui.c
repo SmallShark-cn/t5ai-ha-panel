@@ -292,8 +292,8 @@ static lv_obj_t *s_mon_bar = NULL;
 
 static uint32_t  s_pc_off_until = 0;      /* 关机倒计时截止时间，0=无 */
 static bool      s_mon_on = true;         /* 本地假定的显示器开关状态 */
-static uint32_t  s_pc_lp_ts = 0;          /* 长按时刻，用于抑制随后的点击 */
-static uint32_t  s_mon_lp_ts = 0;
+static bool      s_pc_lp_skip = false;    /* 长按后抑制随后的 CLICKED */
+static bool      s_mon_lp_skip = false;
 static int       s_detail_kind = 0;       /* 0=实体 1=PC 2=Monitor */
 
 /* 显示器详情页控件 */
@@ -718,6 +718,8 @@ static void update_card(int card_idx)
 
 static void card_press_cb(lv_event_t *e)
 {
+    s_lp_idx = -1;
+
     lv_obj_t *card = lv_event_get_current_target(e);
 
 #if CARD_SCALE_FEEDBACK
@@ -934,6 +936,9 @@ static int pc_input_cached(void)
 /* ---------------- 卡片（和 Devices 同一套视觉 + 同一套按压动画） ---------------- */
 static void pc_card_press_cb(lv_event_t *e)
 {
+    s_pc_lp_skip = false;
+    s_mon_lp_skip = false;
+
     lv_obj_t *card = lv_event_get_current_target(e);
 
 #if CARD_SCALE_FEEDBACK
@@ -1020,9 +1025,8 @@ static void pc_card_tap_cb(lv_event_t *e)
     if (s_edit_mode) {
         return;
     }
-    /* 长按刚结束 500ms 内的点击忽略，避免长按又触发一次开关 */
-    if (s_pc_lp_ts && (tal_system_get_millisecond() - s_pc_lp_ts) < 500) {
-        s_pc_lp_ts = 0;
+    /* 长按已处理过这次触摸，忽略随之而来的 CLICKED */
+    if (s_pc_lp_skip) {
         return;
     }
     if (s_pc_off_until) {
@@ -1047,7 +1051,7 @@ static void pc_card_lp_cb(lv_event_t *e)
     if (s_edit_mode) {
         return;
     }
-    s_pc_lp_ts = tal_system_get_millisecond();
+    s_pc_lp_skip = true;
     detail_pc_open();
 }
 
@@ -1058,8 +1062,7 @@ static void mon_card_tap_cb(lv_event_t *e)
     if (s_edit_mode) {
         return;
     }
-    if (s_mon_lp_ts && (tal_system_get_millisecond() - s_mon_lp_ts) < 500) {
-        s_mon_lp_ts = 0;
+    if (s_mon_lp_skip) {
         return;
     }
     if (!pc_online_cached()) {
@@ -1076,7 +1079,7 @@ static void mon_card_lp_cb(lv_event_t *e)
     if (s_edit_mode) {
         return;
     }
-    s_mon_lp_ts = tal_system_get_millisecond();
+    s_mon_lp_skip = true;
     detail_mon_open();
 }
 
@@ -1235,7 +1238,12 @@ static void dp_shutdown_cb(lv_event_t *e)
 }
 
 static void dp_lock_cb(lv_event_t *e) { (void)e; pc_cmd_async("lock", -1); }
-static void dp_sleep_cb(lv_event_t *e) { (void)e; pc_cmd_async("sleep", -1); }
+static void dp_sleep_cb(lv_event_t *e)
+{
+    (void)e;
+    pc_cmd_async("sleep", -1);
+    pc_notify_sleep();          /* 暂停轮询，避免把 PC 唤醒 */
+}
 static void dp_wake_cb(lv_event_t *e) { (void)e; pc_wake_async(); }
 
 static void detail_pc_open(void)
@@ -1521,6 +1529,7 @@ static void home_relayout(void)
         return;
     }
     lv_obj_set_layout(s_content, LV_LAYOUT_NONE);
+    lv_obj_set_scroll_dir(s_content, LV_DIR_VER);
     for (i = 0; i < s_slot_n && i < SLOT_MAX; i++) {
         lv_obj_t *c = s_home_cards[i];
         if (!c) {
@@ -1611,16 +1620,32 @@ static void home_drag_cb(lv_event_t *e)
         s_drag_obj = card;
         s_drag_last = p;
         lv_obj_move_foreground(card);
+        /* 拖动期间禁止容器滚动，否则手势会被父级吃掉 */
+        lv_obj_remove_flag(s_content, LV_OBJ_FLAG_SCROLLABLE);
     } else if (code == LV_EVENT_PRESSING) {
         if (s_drag_obj == card) {
-            lv_obj_set_pos(card,
-                           lv_obj_get_x(card) + (p.x - s_drag_last.x),
-                           lv_obj_get_y(card) + (p.y - s_drag_last.y));
+            int nx = lv_obj_get_x(card) + (p.x - s_drag_last.x);
+            int ny = lv_obj_get_y(card) + (p.y - s_drag_last.y);
+            int max_x = 8 + (EDIT_COLS - 1) * (CARD_W + CARD_GAP);
+
+            if (nx < 8) {
+                nx = 8;
+            }
+            if (nx > max_x) {
+                nx = max_x;
+            }
+            if (ny < 8) {
+                ny = 8;
+            }
+            lv_obj_set_pos(card, nx, ny);
             s_drag_last = p;
         }
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         if (s_drag_obj == card) {
             s_drag_obj = NULL;
+            lv_obj_add_flag(s_content, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_scroll_dir(s_content, LV_DIR_VER);
+            lv_obj_update_layout(s_content);
             home_drop(card);
         }
     }
@@ -2373,6 +2398,7 @@ OPERATE_RET ui_init(void)
     s_content = lv_obj_create(s_scr);
     lv_obj_set_size(s_content, SCR_W, CONTENT_H);
     lv_obj_set_pos(s_content, 0, HEADER_H);
+    lv_obj_set_scroll_dir(s_content, LV_DIR_VER);   /* 只纵向滚动，禁止左右滑 */
     lv_obj_set_style_bg_opa(s_content, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_content, 0, 0);
     lv_obj_set_style_pad_all(s_content, 8, 0);

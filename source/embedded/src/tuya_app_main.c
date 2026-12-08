@@ -137,7 +137,7 @@ static void ha_poll_thread(void *arg)
         {
             static uint32_t last_pc = 0;
             if (pc_take_refresh_request() ||
-                tal_system_get_millisecond() - last_pc >= 5000) {
+                tal_system_get_millisecond() - last_pc >= (uint32_t)pc_poll_interval()) {
                 (void)pc_refresh_status();
                 last_pc = tal_system_get_millisecond();
             }

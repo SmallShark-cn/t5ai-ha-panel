@@ -502,6 +502,9 @@ OPERATE_RET pc_status(int *input, int *bright)
 }
 
 static volatile bool s_pc_need_refresh = false;
+/* PC 睡眠/关机后不要继续发请求，否则网卡的"模式匹配唤醒"会把电脑叫醒 */
+static volatile bool s_pc_suspect_sleep = false;
+static uint32_t      s_pc_sleep_ts = 0;
 
 /* 由 UDP 广播发现线程调用：更新 PC 地址（DHCP 变了也能自动跟上） */
 void pc_set_endpoint(const char *host, int port)
@@ -531,6 +534,27 @@ void pc_get_endpoint(char *host, size_t n, int *port)
         *port = s_pc_port;
     }
     ha_unlock();
+}
+
+void pc_notify_sleep(void)
+{
+    s_pc_suspect_sleep = true;
+    s_pc_sleep_ts = tal_system_get_millisecond();
+    PR_NOTICE("pc: suspend detected, polling paused 60s");
+}
+
+/* 根据 PC 状态给出建议轮询间隔（毫秒） */
+int pc_poll_interval(void)
+{
+    if (s_pc_suspect_sleep) {
+        if (tal_system_get_millisecond() - s_pc_sleep_ts < 60000) {
+            return 60000;
+        }
+    }
+    if (!s_pc_online) {
+        return 30000;
+    }
+    return 5000;
 }
 
 void pc_request_refresh(void)
@@ -566,6 +590,7 @@ OPERATE_RET pc_refresh_status(void)
 
     if (rt == OPRT_OK) {
         s_fail = 0;
+        s_pc_suspect_sleep = false;
     } else if (s_fail < 10) {
         s_fail++;
     }

@@ -68,6 +68,9 @@ void pc_wake_async(void);
 void pc_process_commands(void);
 /* 唤醒后立刻刷一次 PC 状态（避免显示旧值） */
 void pc_request_refresh(void);
+/* 通知客户端"PC 已进入睡眠"：暂停密集轮询，避免把电脑唤醒 */
+void pc_notify_sleep(void);
+int  pc_poll_interval(void);
 bool pc_take_refresh_request(void);
 void pc_get_cached(bool *online, int *input, int *bright);
 
