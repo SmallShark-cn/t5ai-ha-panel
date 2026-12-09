@@ -53,6 +53,15 @@ void ha_client_get_date(char *out, size_t n);
 /* 供 UI 使用的只读计数 */
 int ha_client_count(void);
 
+/* 音频输出设备（最多 8 个） */
+#define HA_AUDIO_MAX 8
+#define HA_AUDIO_NAME_LEN 28
+typedef struct {
+    int  index;
+    bool is_default;
+    char name[HA_AUDIO_NAME_LEN];
+} ha_audio_t;
+
 /* PC 控制：c=shutdown/abort/monoff/monon/input/bright/lock，v=-1 表示不带参数 */
 OPERATE_RET pc_cmd(const char *c, int v);
 OPERATE_RET pc_status(int *input, int *bright);
@@ -71,6 +80,13 @@ void pc_request_refresh(void);
 /* 通知客户端"PC 已进入睡眠"：暂停密集轮询，避免把电脑唤醒 */
 void pc_notify_sleep(void);
 int  pc_poll_interval(void);
+
+/* 音频输出：请求/释放列表刷新（由轮询线程执行），UI 只读缓存 */
+void pc_audio_request(void);
+void pc_audio_release(void);
+void pc_audio_poll(void);
+int  pc_audio_get(ha_audio_t *out, int max);
+const char *pc_audio_current(void);
 bool pc_take_refresh_request(void);
 void pc_get_cached(bool *online, int *input, int *bright);
 

@@ -122,6 +122,7 @@ static void ha_poll_thread(void *arg)
         /* 先执行排队中的控制命令（点击响应 <=200ms） */
         ha_client_process_commands();
         pc_process_commands();
+        pc_audio_poll();
 
         /* 再按周期拉状态 */
         if (tal_system_get_millisecond() - last_sync >= APP_POLL_INTERVAL_MS) {

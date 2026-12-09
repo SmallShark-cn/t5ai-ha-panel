@@ -46,6 +46,7 @@ ACCESS_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "access.lo
 # ----------------------------------------------------------------------------
 user32 = ctypes.windll.user32
 dxva2 = ctypes.windll.dxva2
+ole32 = ctypes.windll.ole32
 
 HWND_BROADCAST = 0xFFFF
 WM_SYSCOMMAND = 0x0112
@@ -145,10 +146,143 @@ def screen_size():
     return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
+
+# ----------------------------------------------------------------------------
+# 音频输出设备控制（MMDevice API + IPolicyConfig）
+# ----------------------------------------------------------------------------
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _PROPERTYKEY(ctypes.Structure):
+    _fields_ = [("fmtid", _GUID), ("pid", wintypes.DWORD)]
+
+
+class _PROPVARIANT(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("w1", ctypes.c_ushort), ("w2", ctypes.c_ushort),
+                ("w3", ctypes.c_ushort), ("p", ctypes.c_void_p), ("p2", ctypes.c_void_p)]
+
+
+def _guid(s):
+    g = _GUID()
+    ole32.CLSIDFromString(ctypes.c_wchar_p(s), ctypes.byref(g))
+    return g
+
+
+def _vtbl(ptr, idx, restype, *argtypes):
+    t = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(t[idx])
+
+
+class AudioCtl:
+    """列举 / 读取 / 切换 Windows 音频输出设备"""
+    CLSID_MMDE = "{BCDE0395-E52F-467C-8E3D-C4579291692E}"
+    IID_MMDE = "{A95664D2-9614-4F35-A746-DE8DB63617E6}"
+    CLSID_PC = "{870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}"
+    IID_PC = "{F8679F50-850A-41CF-9C72-430F290290C8}"
+    PKEY_NAME = "{A45C254E-DF1C-4EFD-8020-67D146A850E0}"
+
+    def __init__(self):
+        self.ole32 = ctypes.windll.ole32
+        # 每个线程都需要初始化 COM
+        self.ole32.CoInitializeEx(None, 0x2)
+
+    def _enumerator(self):
+        en = ctypes.c_void_p()
+        hr = self.ole32.CoCreateInstance(ctypes.byref(_guid(self.CLSID_MMDE)), None, 1,
+                                         ctypes.byref(_guid(self.IID_MMDE)), ctypes.byref(en))
+        return en if hr == 0 else None
+
+    def _devices(self):
+        en = self._enumerator()
+        if not en:
+            return [], None
+        coll = ctypes.c_void_p()
+        _vtbl(en, 3, ctypes.c_long, ctypes.c_int, wintypes.DWORD,
+              ctypes.POINTER(ctypes.c_void_p))(en, 0, 1, ctypes.byref(coll))
+        n = wintypes.UINT(0)
+        _vtbl(coll, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(coll, ctypes.byref(n))
+
+        def dev_id(dev):
+            sp = ctypes.c_wchar_p()
+            _vtbl(dev, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_wchar_p))(dev, ctypes.byref(sp))
+            return sp.value
+
+        def dev_name(dev):
+            store = ctypes.c_void_p()
+            hr = _vtbl(dev, 4, ctypes.c_long, wintypes.DWORD,
+                       ctypes.POINTER(ctypes.c_void_p))(dev, 0, ctypes.byref(store))
+            if hr:
+                return None
+            pv = _PROPVARIANT()
+            pk = _PROPERTYKEY(_guid(self.PKEY_NAME), 14)
+            _vtbl(store, 5, ctypes.c_long, ctypes.POINTER(_PROPERTYKEY),
+                  ctypes.POINTER(_PROPVARIANT))(store, ctypes.byref(pk), ctypes.byref(pv))
+            _vtbl(store, 2, ctypes.c_long)(store)
+            if pv.vt == 31 and pv.p:
+                return ctypes.cast(pv.p, ctypes.c_wchar_p).value
+            return None
+
+        default = ctypes.c_void_p()
+        _vtbl(en, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int,
+              ctypes.POINTER(ctypes.c_void_p))(en, 0, 0, ctypes.byref(default))
+        did = dev_id(default) if default.value else None
+
+        out = []
+        for i in range(n.value):
+            d = ctypes.c_void_p()
+            _vtbl(coll, 4, ctypes.c_long, wintypes.UINT,
+                  ctypes.POINTER(ctypes.c_void_p))(coll, i, ctypes.byref(d))
+            out.append({"id": dev_id(d), "name": dev_name(d)})
+        return out, did
+
+    def list(self):
+        devs, did = self._devices()
+        res = []
+        for i, d in enumerate(devs):
+            res.append({"index": i, "id": d["id"], "name": d["name"],
+                        "default": d["id"] == did})
+        return res
+
+    def set_default(self, index):
+        devs, _ = self._devices()
+        if index < 0 or index >= len(devs):
+            return False, None
+        dev_id = devs[index]["id"]
+        pc = ctypes.c_void_p()
+        hr = self.ole32.CoCreateInstance(ctypes.byref(_guid(self.CLSID_PC)), None, 1,
+                                         ctypes.byref(_guid(self.IID_PC)), ctypes.byref(pc))
+        if hr != 0:
+            return False, None
+        ok = True
+        for role in (0, 1, 2):          # Console / Multimedia / Communications
+            if _vtbl(pc, 13, ctypes.c_long, ctypes.c_wchar_p, ctypes.c_int)(pc, dev_id, role) != 0:
+                ok = False
+        return ok, devs[index]["name"]
+
+
+def short_name(name, limit=26):
+    """面板字体只有 ASCII：去掉非 ASCII 字符，保留可读部分"""
+    if not name:
+        return "Unknown"
+    keep = "".join(ch for ch in name if 32 <= ord(ch) < 127)
+    keep = " ".join(keep.split())
+    if not keep:
+        keep = "Device"
+    if len(keep) > limit:
+        cut = keep[:limit]
+        sp = cut.rfind(" ")
+        keep = (cut[:sp] if sp > limit // 2 else cut).rstrip(" (")
+    return keep
+
+
 # ----------------------------------------------------------------------------
 # 状态缓存 + 后台工作线程
 # ----------------------------------------------------------------------------
 _cache = {
+    "audio": None,
+    "audio_list": [],
     "brightness": None,
     "input": None,
     "screen": list(screen_size()),
@@ -172,6 +306,39 @@ def _ddc_guard(fn, *a):
         _ddc_lock.release()
 
 
+_audio = None
+
+
+def _audio_ctl():
+    global _audio
+    if _audio is None:
+        try:
+            _audio = AudioCtl()
+        except Exception as e:                                      # noqa: BLE001
+            _log("audio init failed: %s" % e)
+            return None
+    return _audio
+
+
+def _refresh_audio():
+    ctl = _audio_ctl()
+    if ctl is None:
+        return
+    try:
+        devs = ctl.list()
+    except Exception as e:                                          # noqa: BLE001
+        _log("audio list failed: %s" % e)
+        return
+    cur = None
+    for d in devs:
+        if d["default"]:
+            cur = short_name(d["name"])
+    with _cache_lock:
+        _cache["audio_list"] = devs
+        if cur:
+            _cache["audio"] = cur
+
+
 def _refresh_cache():
     br = _ddc_guard(ddc_read, VCP_BRIGHTNESS)
     inp = _ddc_guard(ddc_read, VCP_INPUT)
@@ -183,6 +350,7 @@ def _refresh_cache():
         _cache["screen"] = list(screen_size())
         _cache["updated"] = time.time()
         _cache["ok"] = True
+    _refresh_audio()
 
 
 def _do_cmd(c):
@@ -367,10 +535,28 @@ class Handler(BaseHTTPRequestHandler):
                         "ok": True,
                         "brightness": _cache["brightness"],
                         "input": _cache["input"],
+                        "audio": _cache["audio"],
                         "screen": _cache["screen"],
                         "stale": stale,
                         "host": socket.gethostname(),
                     })
+                return
+
+            if u.path == "/audio":
+                with _cache_lock:
+                    devs = list(_cache["audio_list"])
+                    cur = _cache["audio"]
+                lines = []
+                for d in devs:
+                    lines.append("AU|%d|%d|%s" % (d["index"], 1 if d["default"] else 0,
+                                                  short_name(d["name"])))
+                lines.append("AU|END")
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             if c == "monoff":
@@ -387,6 +573,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(cmd_sleep())
             elif c == "lock":
                 self._send(cmd_lock())
+            elif c == "audio":
+                if v is None:
+                    self._send({"ok": False, "error": "missing v"}, 400)
+                    return
+                try:
+                    ctl = AudioCtl()          # 必须在本线程初始化 COM
+                    ok, name = ctl.set_default(int(v))
+                except Exception as e:                          # noqa: BLE001
+                    _log("audio switch failed: %s" % e)
+                    ok, name = False, None
+                _refresh_audio()
+                self._send({"ok": bool(ok), "index": int(v),
+                            "name": short_name(name) if name else None})
             elif c in ("bright", "input"):
                 if v is None:
                     self._send({"ok": False, "error": "missing v"}, 400)

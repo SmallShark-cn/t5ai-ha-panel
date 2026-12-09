@@ -32,6 +32,7 @@ static char         s_date[20] = "";
 static char         s_pc_host[24] = APP_PC_HOST;
 static int          s_pc_port = APP_PC_PORT;
 static bool         s_pc_online = false;
+static char         s_pc_audio[HA_AUDIO_NAME_LEN] = "";
 static int          s_pc_input = -1;
 static int          s_pc_bright = -1;
 
@@ -498,6 +499,20 @@ OPERATE_RET pc_status(int *input, int *bright)
         p = strstr(rsp, "\"input\":");
         *input = p ? atoi(p + 8) : -1;
     }
+    {
+        const char *a = strstr(rsp, "\"audio\":");
+        ha_lock();
+        if (a) {
+            const char *q1 = strchr(a + 8, '\"');
+            const char *q2 = q1 ? strchr(q1 + 1, '\"') : NULL;
+            if (q1 && q2 && (q2 - q1 - 1) > 0 &&
+                (size_t)(q2 - q1 - 1) < sizeof(s_pc_audio)) {
+                memcpy(s_pc_audio, q1 + 1, (size_t)(q2 - q1 - 1));
+                s_pc_audio[q2 - q1 - 1] = '\0';
+            }
+        }
+        ha_unlock();
+    }
     return OPRT_OK;
 }
 
@@ -604,6 +619,87 @@ OPERATE_RET pc_refresh_status(void)
     }
     ha_unlock();
     return rt;
+}
+
+/* ---------------- 音频输出设备 ---------------- */
+static ha_audio_t s_audio_list[HA_AUDIO_MAX];
+static int        s_audio_n = 0;
+static volatile bool s_audio_want = false;
+static uint32_t   s_audio_last = 0;
+
+void pc_audio_request(void)
+{
+    s_audio_want = true;
+}
+
+void pc_audio_release(void)
+{
+    s_audio_want = false;
+}
+
+static void pc_audio_fetch(void)
+{
+    static char rsp[640];
+    ha_audio_t tmp[HA_AUDIO_MAX];
+    int n = 0;
+    char *line;
+
+    if (http_do(s_pc_host, s_pc_port, "GET", "/audio", NULL, rsp, sizeof(rsp)) != OPRT_OK) {
+        return;
+    }
+    memset(tmp, 0, sizeof(tmp));
+    line = strtok(rsp, "\r\n");
+    while (line && n < HA_AUDIO_MAX) {
+        if (strncmp(line, "AU|", 3) == 0 && strncmp(line, "AU|END", 6) != 0) {
+            int idx = -1;
+            int def = 0;
+            char name[HA_AUDIO_NAME_LEN * 2] = "";
+
+            if (sscanf(line + 3, "%d|%d|%63[^\n]", &idx, &def, name) >= 3) {
+                tmp[n].index = idx;
+                tmp[n].is_default = (def != 0);
+                strncpy(tmp[n].name, name, HA_AUDIO_NAME_LEN - 1);
+                n++;
+            }
+        }
+        line = strtok(NULL, "\r\n");
+    }
+
+    ha_lock();
+    memcpy(s_audio_list, tmp, sizeof(tmp));
+    s_audio_n = n;
+    ha_unlock();
+}
+
+void pc_audio_poll(void)
+{
+    uint32_t now;
+
+    if (!s_audio_want) {
+        return;
+    }
+    now = tal_system_get_millisecond();
+    if (now - s_audio_last < 4000) {
+        return;
+    }
+    s_audio_last = now;
+    pc_audio_fetch();
+}
+
+int pc_audio_get(ha_audio_t *out, int max)
+{
+    int n;
+
+    ha_lock();
+    n = (s_audio_n < max) ? s_audio_n : max;
+    memcpy(out, s_audio_list, sizeof(ha_audio_t) * (size_t)n);
+    ha_unlock();
+    return n;
+}
+
+const char *pc_audio_current(void)
+{
+    return s_pc_audio;
 }
 
 void pc_get_cached(bool *online, int *input, int *bright)

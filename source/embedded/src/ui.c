@@ -294,12 +294,21 @@ static uint32_t  s_pc_off_until = 0;      /* 关机倒计时截止时间，0=无
 static bool      s_mon_on = true;         /* 本地假定的显示器开关状态 */
 static bool      s_pc_lp_skip = false;    /* 长按后抑制随后的 CLICKED */
 static bool      s_mon_lp_skip = false;
-static int       s_detail_kind = 0;       /* 0=实体 1=PC 2=Monitor */
+static int       s_detail_kind = 0;       /* 0=实体 1=PC 2=Monitor 3=Audio */
 
 /* 显示器详情页控件 */
 static lv_obj_t *d_mon_slider = NULL;
 static lv_obj_t *d_mon_val = NULL;
 static lv_obj_t *d_mon_cur = NULL;
+static lv_obj_t *d_audio_cur = NULL;      /* PC 详情页里的当前音频设备文字 */
+static lv_obj_t *d_audio_row[HA_AUDIO_MAX];
+static lv_obj_t *d_audio_lbl[HA_AUDIO_MAX];
+static int       d_audio_row_idx[HA_AUDIO_MAX];
+static int       d_audio_row_n = 0;
+static int       s_audio_sel = -1;        /* 本地先选中的音频设备 index */
+static uint32_t  s_audio_sel_until = 0;
+static int       s_input_sel = -1;        /* 本地先选中的显示器输入源 */
+static uint32_t  s_input_sel_until = 0;
 static lv_obj_t *d_btn_dp1 = NULL;
 static lv_obj_t *d_btn_hdmi1 = NULL;
 static int       s_mon_bright = -1;       /* 乐观亮度 */
@@ -327,8 +336,12 @@ static void card_long_cb(lv_event_t *e);
 static void content_rebuild(void);
 static void detail_open(int ent_idx);
 static void slide_in_ready(lv_anim_t *a);
+
+static void pc_cards_refresh(void);
 static void detail_pc_open(void);
 static void detail_mon_open(void);
+static void detail_audio_open(void);
+static void detail_audio_refresh(void);
 static void detail_pc_refresh(void);
 static void detail_mon_refresh(void);
 static lv_obj_t *detail_shell(const char *title, int kind);
@@ -1033,12 +1046,14 @@ static void pc_card_tap_cb(lv_event_t *e)
         PR_NOTICE("ui: shutdown cancelled (tap)");
         pc_cmd_async("abort", -1);
         s_pc_off_until = 0;
+        pc_cards_refresh();              /* 先切 UI：立刻恢复 ON */
         return;
     }
     if (pc_online_cached()) {
         PR_NOTICE("ui: shutdown requested (5s)");
         pc_cmd_async("shutdown", 5);
         s_pc_off_until = tal_system_get_millisecond() + 5000;
+        pc_cards_refresh();              /* 先切 UI：立刻变黄显示倒计时 */
     } else {
         PR_NOTICE("ui: wake requested");
         pc_wake_async();
@@ -1069,6 +1084,7 @@ static void mon_card_tap_cb(lv_event_t *e)
         return;                 /* PC 关机时无法控制显示器 */
     }
     s_mon_on = !s_mon_on;
+    pc_cards_refresh();                     /* 先切 UI，再发命令 */
     pc_cmd_async(s_mon_on ? "monon" : "monoff", -1);
     PR_NOTICE("ui: monitor -> %d", s_mon_on);
 }
@@ -1246,6 +1262,12 @@ static void dp_sleep_cb(lv_event_t *e)
 }
 static void dp_wake_cb(lv_event_t *e) { (void)e; pc_wake_async(); }
 
+static void dp_audio_cb(lv_event_t *e)
+{
+    (void)e;
+    detail_audio_open();
+}
+
 static void detail_pc_open(void)
 {
     lv_obj_t *p = detail_shell("PC", 1);
@@ -1255,19 +1277,124 @@ static void detail_pc_open(void)
     detail_button(p, "LOCK PC", 12, 180, SCR_W - 24, 54, COL_BTN, dp_lock_cb, NULL);
     detail_button(p, "WAKE (WoL)", 12, 242, SCR_W - 24, 54, 0x1F4F2F, dp_wake_cb, NULL);
 
-    {
-        lv_obj_t *tip = lv_label_create(p);
-        lv_obj_set_width(tip, SCR_W - 24);
-        lv_obj_set_style_text_font(tip, &lv_font_montserrat_12, 0);
-        lv_obj_set_style_text_color(tip, lv_color_hex(COL_DIM), 0);
-        lv_label_set_text(tip, "SLEEP = suspend to RAM (fast resume)");
-        lv_obj_set_pos(tip, 12, 306);
-    }
+    detail_button(p, "AUDIO OUT", 12, 304, SCR_W - 24, 50, 0x3A2E5F, dp_audio_cb, NULL);
+
+    d_audio_cur = lv_label_create(p);
+    lv_obj_set_width(d_audio_cur, SCR_W - 24);
+    lv_obj_set_style_text_font(d_audio_cur, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(d_audio_cur, lv_color_hex(COL_DIM), 0);
+    lv_label_set_text(d_audio_cur, "-");
+    lv_obj_set_pos(d_audio_cur, 12, 362);
 }
 
 static void detail_pc_refresh(void)
 {
-    /* PC 详情页内容都是静态按钮，无需刷新 */
+    const char *cur = pc_audio_current();
+
+    if (d_audio_cur && cur && cur[0]) {
+        if (strcmp(lv_label_get_text(d_audio_cur), cur) != 0) {
+            lv_label_set_text(d_audio_cur, cur);
+            lv_obj_set_style_text_color(d_audio_cur, lv_color_hex(COL_ACCENT), 0);
+            lv_obj_invalidate(d_audio_cur);
+        }
+    }
+}
+
+/* ---------------- 音频输出详情 ---------------- */
+static void da_row_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+
+    PR_NOTICE("ui: audio -> %d", idx);
+    /* 乐观更新：先把 UI 切过去，再让后台发命令 */
+    s_audio_sel = idx;
+    s_audio_sel_until = tal_system_get_millisecond() + 6000;
+    detail_audio_refresh();
+    pc_cmd_async("audio", idx);
+    pc_audio_request();          /* 让轮询线程尽快刷新列表 */
+}
+
+static void detail_audio_open(void)
+{
+    lv_obj_t *p = detail_shell("Audio out", 3);
+    int i;
+    int n;
+    ha_audio_t list[HA_AUDIO_MAX];
+
+    n = pc_audio_get(list, HA_AUDIO_MAX);
+    d_audio_row_n = n;
+
+    for (i = 0; i < HA_AUDIO_MAX; i++) {
+        lv_obj_t *row = lv_button_create(p);
+        lv_obj_t *lbl;
+
+        lv_obj_set_pos(row, 12, 56 + i * 46);
+        lv_obj_set_size(row, SCR_W - 24, 42);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(COL_BTN), 0);
+        lv_obj_set_style_shadow_width(row, 0, 0);
+        lv_obj_add_event_cb(row, da_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        lbl = lv_label_create(row);
+        lv_obj_set_width(lbl, SCR_W - 60);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+        lv_label_set_text(lbl, "");
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_TEXT), 0);
+        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 4, 0);
+
+        d_audio_row[i] = row;
+        d_audio_lbl[i] = lbl;
+        d_audio_row_idx[i] = -1;
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+    }
+    detail_audio_refresh();
+    pc_audio_request();
+}
+
+static void detail_audio_refresh(void)
+{
+    ha_audio_t list[HA_AUDIO_MAX];
+    int n = pc_audio_get(list, HA_AUDIO_MAX);
+    int i;
+
+    /* 服务端已经切过去了，就结束本地覆盖 */
+    if (s_audio_sel >= 0) {
+        for (i = 0; i < n; i++) {
+            if (list[i].is_default && list[i].index == s_audio_sel) {
+                s_audio_sel = -1;
+                break;
+            }
+        }
+    }
+
+    for (i = 0; i < HA_AUDIO_MAX; i++) {
+        lv_obj_t *row = d_audio_row[i];
+        if (!row) {
+            continue;
+        }
+        if (i >= n) {
+            lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_HIDDEN);
+        d_audio_row_idx[i] = list[i].index;
+        if (strcmp(lv_label_get_text(d_audio_lbl[i]), list[i].name) != 0) {
+            lv_label_set_text(d_audio_lbl[i], list[i].name);
+            lv_obj_invalidate(row);
+        }
+        {
+            bool local = (s_audio_sel >= 0 &&
+                          tal_system_get_millisecond() < s_audio_sel_until);
+            /* 本地刚点过时，只认本地选择：旧设备的高亮立刻消失 */
+            bool sel = local ? (list[i].index == s_audio_sel) : list[i].is_default;
+            lv_obj_set_style_bg_color(row, lv_color_hex(sel ? COL_CARD_ON : COL_BTN), 0);
+            lv_obj_set_style_border_width(row, 1, 0);
+            lv_obj_set_style_border_color(row, lv_color_hex(sel ? COL_ON : 0x2B3138), 0);
+            lv_obj_set_style_text_color(d_audio_lbl[i],
+                                        lv_color_hex(sel ? COL_ON : COL_TEXT), 0);
+        }
+    }
 }
 
 /* ---------------- 显示器详情 ---------------- */
@@ -1306,8 +1433,23 @@ static void dm_monon_cb(lv_event_t *e)
     pc_cmd_async("monon", -1);
 }
 
-static void dm_dp1_cb(lv_event_t *e)   { (void)e; pc_cmd_async("input", MON_INPUT_DP1); }
-static void dm_hdmi1_cb(lv_event_t *e) { (void)e; pc_cmd_async("input", MON_INPUT_HDMI1); }
+static void dm_dp1_cb(lv_event_t *e)
+{
+    (void)e;
+    s_input_sel = MON_INPUT_DP1;
+    s_input_sel_until = tal_system_get_millisecond() + 6000;
+    detail_mon_refresh();                 /* 先切 UI */
+    pc_cmd_async("input", MON_INPUT_DP1);
+}
+
+static void dm_hdmi1_cb(lv_event_t *e)
+{
+    (void)e;
+    s_input_sel = MON_INPUT_HDMI1;
+    s_input_sel_until = tal_system_get_millisecond() + 6000;
+    detail_mon_refresh();                 /* 先切 UI */
+    pc_cmd_async("input", MON_INPUT_HDMI1);
+}
 
 static void detail_mon_open(void)
 {
@@ -1374,6 +1516,11 @@ static void detail_mon_refresh(void)
         if (strcmp(lv_label_get_text(d_mon_cur), buf) != 0) {
             lv_label_set_text(d_mon_cur, buf);
         }
+    }
+    if (s_input_sel >= 0 && tal_system_get_millisecond() < s_input_sel_until) {
+        in = s_input_sel;                 /* 本地刚点过，先按本地的显示 */
+    } else {
+        s_input_sel = -1;
     }
     if (d_btn_dp1 && d_btn_hdmi1) {
         lv_obj_set_style_bg_color(d_btn_dp1, lv_color_hex(in == MON_INPUT_DP1 ? COL_ACCENT : 0x1F3A5F), 0);
@@ -2257,6 +2404,8 @@ static void ui_tick(lv_timer_t *t)
             detail_pc_refresh();
         } else if (s_detail_kind == 2) {
             detail_mon_refresh();
+        } else if (s_detail_kind == 3) {
+            detail_audio_refresh();
         } else if (s_detail_idx >= 0) {
             detail_refresh();
         }
