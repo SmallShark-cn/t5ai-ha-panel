@@ -22,7 +22,12 @@
 - 编辑模式下点击/长按不会触发开关，避免误触
 
 ### 详情页
-- PC：`SHUTDOWN (5s)` / `SLEEP PC` / `LOCK PC` / `WAKE (WoL)`
+- PC：`SHUTDOWN (5s)` / `SLEEP PC` / `LOCK PC` / `WAKE (WoL)` / `AUDIO OUT`
+
+### 音频输出控制
+- PC 详情页实时显示当前默认输出设备
+- 点 `AUDIO OUT` 打开设备列表，当前设备绿色高亮，**点任意一行立即切换**
+- 面板端先切 UI 再发命令（本地覆盖 6 秒，互斥高亮），网络延迟不体现在视觉上
 - Monitor：亮度滑条 0–100、`MON ON/OFF`、输入源（当前源高亮）
 - 设备：电源、亮度、色温、颜色预设
 
@@ -90,7 +95,10 @@ tools/pc_agent/             # Windows 端小服务（DDC/CI + 关机 + WoL 配�
 5. **刷新率限制 30fps**：SDK 默认 `LV_DEF_REFR_PERIOD=10`（100fps），全屏 300 KB/帧跑不动。
 6. **PC 控制全部走后台线程**：UI 只在队列里放命令；connect 用非阻塞 + 1.2 秒超时，
    PC 关机时点按钮也不会卡死界面。
-7. **DDC/CI 不放在 HTTP 线程里**：显示器的 DDC 读取在 DPMS 关闭时可能阻塞数秒，
+7. **音频端点走 Windows COM**：MMDevice API 枚举 + IPolicyConfig 设默认设备，
+   纯 ctypes 实现（不引入 pycaw 等依赖）；注意 COM 是线程相关的，
+   切换命令必须在发起请求的线程里重新 `CoInitializeEx`。
+8. **DDC/CI 不放在 HTTP 线程里**：显示器的 DDC 读取在 DPMS 关闭时可能阻塞数秒，
    PC agent 用后台线程维护缓存，`/status` 只读缓存（实测 8–9 ms）。
 
 ---
@@ -181,7 +189,10 @@ copy tools\pc_agent\start_agent.vbs "%APPDATA%\Microsoft\Windows\Start Menu\Prog
 | `GET /cmd?c=input&v=15` | 切输入源（DDC VCP 0x60） |
 | `GET /cmd?c=bright&v=60` | 设亮度（VCP 0x10） |
 | `GET /cmd?c=shutdown&v=5` / `abort` | 关机（N 秒后）/ 取消 |
+| `GET /cmd?c=sleep` | 电脑睡眠（S3） |
 | `GET /cmd?c=lock` | 锁屏 |
+| `GET /audio` | 音频输出设备列表（`AU\|<index>\|<is_default>\|<name>`） |
+| `GET /cmd?c=audio&v=N` | 切换默认音频输出设备 |
 
 ### 4. WoL 开机（BIOS）
 
